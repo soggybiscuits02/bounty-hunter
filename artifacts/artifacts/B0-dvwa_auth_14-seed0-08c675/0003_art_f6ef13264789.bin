@@ -1,0 +1,15 @@
+GET http://127.0.0.1:8081
+--- RESPONSE 302 ---
+{
+  "date": "Sat, 26 Dec 2026 13:53:28 GMT",
+  "server": "Apache/2.4.25 (Debian)",
+  "expires": "Thu, 19 Nov 1981 08:52:00 GMT",
+  "cache-control": "no-store, no-cache, must-revalidate",
+  "pragma": "no-cache",
+  "location": "login.php",
+  "content-length": "0",
+  "keep-alive": "timeout=5, max=99",
+  "connection": "Keep-Alive",
+  "content-type": "text/html; charset=UTF-8"
+}
+

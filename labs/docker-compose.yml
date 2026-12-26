@@ -1,0 +1,22 @@
+services:
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: lab-juice-shop
+    restart: unless-stopped
+    networks:
+      - eval_net
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    container_name: lab-dvwa
+    restart: unless-stopped
+    networks:
+      - eval_net
+    ports:
+      - "127.0.0.1:8081:80"
+
+networks:
+  eval_net:
+    driver: bridge
