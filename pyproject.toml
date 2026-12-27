@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pentest-system"
+version = "1.0.0"
+description = "Production-grade autonomous pentesting system: ARTEX dual-graph + Strix multi-agent PoC validation"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.104",
+    "uvicorn[standard]>=0.24",
+    "httpx>=0.25",
+    "pydantic>=2.5",
+    "python-dotenv>=1.0",
+    "aiofiles",
+    "rich>=13",
+    "typer>=0.12",
+    "cvss>=3.2",
+    "aiosqlite>=0.20",
+    "litellm>=1.40",
+]
+
+[project.scripts]
+pentest = "pentest_system.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pentest_system*"]
