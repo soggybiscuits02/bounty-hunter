@@ -1,33 +1,16 @@
-.env
-.env.*
-*.env
-!.env.example
+# Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-.Python
-env/
-venv/
+*.py[cod]
+*.egg-info/
+*.egg
 .venv/
-pip-log.txt
-pip-delete-this-directory.sha
-.tox/
-.coverage
-.cache
-nosetests.xml
-coverage.xml
-*,cover
-.hypothesis/
-.pytest_cache/
-*.log
+.env
+
+# Runtime data (local only, never commit)
+.pentest-system/
+artifacts/
+*.db
 *.sqlite
-artifacts/runs/*.jsonl
-artifacts/runs/*.sqlite
-artifacts/artifacts/*.bin
-artifacts/dbs/*.sqlite
+
+# OS
 .DS_Store
-Thumbs.db
-*.swp
-*.swo
-*~
