@@ -1,46 +1,53 @@
 # Setup
 
-pentest-system is a Python 3.10+ package. Install into a virtual environment
-and run via the `pentest` console script.
+AI Bounty Hunter — Python 3.10+, single process, local lab targets.
 
 ---
 
 ## Prerequisites
 
-- Python 3.10 or newer
+- Python 3.10+
 - `pip` or `uv`
-- (Optional) External binaries for enhanced scanning: `nuclei`, `nmap`,
-  `httpx`, `sqlmap`. The system includes built-in nuclei-style templates and
-  runs fully without any external binary.
+- Docker + Docker Compose (for Juice Shop / DVWA labs)
+- (Optional) External binaries: `nuclei`, `nmap`, `httpx`, `sqlmap`, `ffuf`,
+  `subfinder`, `katana`, `interactsh` — gated by PolicyGateway; system runs
+  without them.
 
 ---
 
 ## Installation
 
 ```bash
-# Clone / enter the project
-cd C:/Users/ez/pentest-system
+cd C:/Users/ez/bounty-hunter
 
-# Create a virtual environment
 python -m venv .venv
+source .venv/Scripts/activate        # Git Bash / MSYS
+# .venv\Scripts\activate.bat         # cmd
+# .venv\Scripts\Activate.ps1         # PowerShell
 
-# Activate it
-# Windows (PowerShell):
-.venv\Scripts\Activate.ps1
-# Windows (cmd):
-.venv\Scripts\activate.bat
-# Git Bash / MSYS:
-source .venv/Scripts/activate
-
-# Install the package in editable mode
 pip install -e .
 ```
 
 Verify:
 
 ```bash
-pentest --help
+python -m pytest tests/ -q
+# 23 passed
 ```
+
+---
+
+## Start the Labs
+
+```bash
+docker compose -f labs/docker-compose.yml up -d
+```
+
+Targets:
+- Juice Shop: `http://127.0.0.1:3000`
+- DVWA: `http://127.0.0.1:8081`
+
+Reset between seeds to prevent state leakage.
 
 ---
 
@@ -50,33 +57,29 @@ Copy `.env.example` to `.env` and fill in values:
 
 ```bash
 cp .env.example .env
-# edit .env — add at least one LLM API key if you want the LLM planner
 ```
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `OPENAI_API_KEY` | no* | LLM planner via LiteLLM |
-| `ANTHROPIC_API_KEY` | no* | LLM planner via LiteLLM |
-| `LITELLM_API_KEY` | no* | LLM planner via LiteLLM |
-| `PENTEST_DB_PATH` | no | Default `~/.pentest-system/pentest.db` |
-| `PENTEST_AUTO_APPROVE` | no | Default `false` |
+| `TOKENHARBOR_BASE_URL` | no | Live provider base URL |
+| `TOKENHARBOR_API_KEY` | no | Live provider API key |
+| `TOKENHARBOR_MODEL_ID` | no | Model ID |
 
-\* At least one is required to enable the LLM-driven planner; otherwise the
-system falls back to the rule-based planner automatically.
+Dry-run ablation (`--mock`) requires no API key — `$0` cost.
 
 ---
 
-## Verifying the Install
+## Run
 
 ```bash
-pentest summary
-# Expected: a table of storage counts (all zeros on a fresh DB)
+# Dry-run ablation (MockLLM, exercises SafeToolRunner + PolicyGateway + LoopGuard)
+python eval/run_ablation.py --config B0 --mock --limit 3
 
-pentest run http://127.0.0.1:18787 --auto-approve
-# Expected: runs the closed loop, prints findings + JSON report
+# Full integration tests
+python -m pytest tests/ -q
 
-pentest web
-# Expected: API at http://127.0.0.1:8787
+# Oracle qualification (positive controls, known solutions against live labs)
+python agent/positive_controls.py --all
 ```
 
 ---
@@ -84,7 +87,6 @@ pentest web
 ## Uninstall
 
 ```bash
-pip uninstall pentest-system
-rm -rf .venv
-rm -rf ~/.pentest-system   # optional: removes the SQLite database
+pip uninstall ai-bounty-hunter
+rm -rf .venv .pentest-system artifacts
 ```

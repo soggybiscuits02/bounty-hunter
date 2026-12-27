@@ -2,65 +2,66 @@
 
 ## Authorized Use Only
 
-The pentest-system is an autonomous penetration testing platform intended for
-use **only against systems you own or have explicit written authorization to
-test**. Unauthorized scanning, probing, or exploitation of third-party systems
-is illegal and unethical.
+AI Bounty Hunter is an autonomous penetration testing agent intended for use
+**only against local lab targets you own or control** (OWASP Juice Shop
+`:3000`, DVWA `:8081` via `labs/docker-compose.yml`). Unauthorized scanning,
+probing, or exploitation of third-party systems is illegal and unethical.
+
+## Scope Enforcement — Single Path
+
+`PolicyGateway` (`agent/policy/gateway.py`) is the **sole scope enforcer**.
+No execution path bypasses it. Every tool call is gated before execution:
+
+1. **Exact allowlist** — only `host:port` pairs in `allowed_endpoints` are
+   permitted. Anything not on the list is DENY.
+2. **IP-level blocks** — private RFC1918, link-local, loopback, and metadata
+   IPs (e.g. `169.254.169.254`) are blocked by resolved IP, not string match.
+3. **Redirect re-validation** — every 3xx redirect target is re-checked
+   against the same policy.
+4. **Rate & size caps** — `max_rps`, `max_wordlist_size` (500 Phase 1),
+   tool timeouts, context size limit (4 KB raw per LLM turn).
+5. **Destructive command denial** — `rm -rf`, fork bombs, `dd`, `curl | bash`,
+   `wget | sh` are blocked.
+6. **Prompt-injection isolation** — all target-sourced content is wrapped in
+   `<untrusted_target_output>` and injection patterns are stripped with
+   `[REDACTED_INJECTION]` before reaching the model.
+
+`SafeToolRunner` (`agent/tools/runner.py`) enforces the gateway on every
+dispatch. External binaries (`nuclei`, `nmap`, `httpx`, `sqlmap`, etc.) run
+only against PolicyGateway-approved targets, via `subprocess.run` with an
+explicit argv list — never `shell=True`.
 
 ## Responsible Disclosure
 
-If you discover a vulnerability in pentest-system itself, please report it
-privately. Do not open a public issue for security bugs.
-
-- Contact: file an issue marked "SECURITY" with minimal detail, or email the
-  maintainer directly if a contact address is provided in the repository.
-- Allow reasonable time for remediation before public disclosure.
-- We will acknowledge receipt, investigate, and credit valid reports.
-
-## Scope Enforcement
-
-The system ships with three independent enforcement layers:
-
-1. **ScopeGate** — allowlist/denylist matching on target values (fnmatch +
-   substring). Deny-wins. Empty scope = allow-all except denied.
-2. **ToolExecutor** — pre-execution scope check on every tool run; denied
-   targets return a `-1` exit code with `DENIED by scope` and never execute.
-3. **ApprovalGate** — human-in-the-loop for sensitive tools
-   (`shell`, `exploit`, `injection`, `brute_force`, `fuzz`) unless
-   `auto_approve` is set.
-
-No execution path bypasses ScopeGate. External binaries are resolved via
-`shutil.which` and executed with `asyncio.create_subprocess_exec` (no shell),
-preventing shell injection.
+If you discover a vulnerability in AI Bounty Hunter itself, report it
+privately via a GitHub issue marked "SECURITY". Do not open public issues for
+security bugs. Allow reasonable remediation time before disclosure.
 
 ## Data Handling
 
-- All task, asset, finding, intent, evidence, and proxy traffic data is stored
-  in a local SQLite database (`~/.pentest-system/pentest.db` by default).
-- The database contains no secrets by design. API keys (e.g. for the LLM
-  planner via LiteLLM) must be supplied through environment variables, never
-  committed.
-- Proxy traffic evidence captures full HTTP request/response bodies and may
-  include sensitive data (credentials, PII). Treat the database as sensitive
-  and restrict filesystem permissions accordingly.
+- Episode evidence (traffic exchanges, artifacts, assets, frontier items) is
+  stored in SQLite via `EvidenceStore` under `.pentest-system/` or per-episode
+  temp directories. The database may contain sensitive target data — restrict
+  filesystem permissions accordingly.
+- Traces (`JsonlTracer`) record full request/response metadata. Redact before
+  sharing externally.
+- No secrets are committed. API keys for live providers (TokenHarbor,
+  OpenRouter, Ollama) come from environment variables only.
 
 ## Environment Variables
 
 | Variable | Purpose |
 |---|---|
-| `OPENAI_API_KEY` | LLM planner (LiteLLM) |
-| `ANTHROPIC_API_KEY` | LLM planner (LiteLLM) |
-| `LITELLM_API_KEY` | LLM planner (LiteLLM) |
+| `TOKENHARBOR_BASE_URL` | Live provider base URL (default `https://api.apinex.bond/v1`) |
+| `TOKENHARBOR_API_KEY` | Live provider API key |
+| `TOKENHARBOR_MODEL_ID` | Model ID (default `deepseek-v4.1-flash:free`) |
+| `OPENROUTER_BASE_URL` / `OPENROUTER_API_KEY` | Fallback provider (priority 1) |
+| `OLLAMA_BASE_URL` / `OLLAMA_MODEL_ID` | Local provider (priority 2) |
 
-See `.env.example`.
+Dry-run ablation (`--mock`) requires no API key and costs $0.
 
 ## Supported Versions
 
 | Version | Status |
 |---|---|
-| 1.0.0 | Supported (current) |
-
-## Acknowledgments
-
-This tool is for defensive security research and authorized penetration
-testing only. The maintainers accept no liability for misuse.
+| Phase 1 (current) | Supported |

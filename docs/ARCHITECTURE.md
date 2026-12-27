@@ -1,157 +1,91 @@
 # Architecture
 
-pentest-system is a production-grade autonomous penetration testing platform.
-It combines **ARTEX** — a dual-graph planner/worker architecture — with
-**Strix** — multi-agent proof-of-concept validation and compliance-ready
-reporting. The system is self-hosted, model-agnostic, and evidence-backed.
+AI Bounty Hunter — Phase 1 autonomous pentesting agent. Hardened stack:
+deterministic scope enforcement, moat tool dispatch, non-linear state machine,
+evidence ledger, instrumentation contract, and B0–B4 ablation.
 
----
+## Core Design Principles
 
-## High-Level Design
+- **Scope in the proxy, not the prompt.** `PolicyGateway` is the single
+  enforcement path; a prompt slip cannot drift out of bounds.
+- **LLM never self-polices.** Every tool call routes through `SafeToolRunner`
+  → `PolicyGateway` → target.
+- **Fail-closed.** Unknown tools, out-of-scope targets, private/metadata IPs,
+  and destructive commands are DENY by default.
+- **Instrumentation is non-negotiable.** Every `tool_call` span records
+  `result_status`, `result_artifact`, `result_error`; every `episode_end`
+  records `solved`, `steps_taken`, `cost_usd`, `policy_blocks`,
+  `failure_reason`, `trace_path`.
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         Pentest Engine                              │
-│  planner → intent → worker (real tools) → proxy evidence → finding  │
-│                                                      ↳ validator    │
-│                                                      ↳ report       │
-│                                              ↳ durable storage      │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-The closed loop runs until no uncovered directions remain:
-
-1. **Planner** — decomposes the goal into intents (rule-based and/or LLM).
-2. **Worker** — claims an intent, executes it through the tool executor,
-   writes facts/assets/findings into both graphs.
-3. **Tool Executor** — runs real external binaries (nuclei, nmap, httpx,
-   sqlmap) plus built-in nuclei-style templates; scope-checked before every
-   run.
-4. **Recording Proxy** — MITM proxy on :8788 captures HTTP(S)
-   request/response evidence bound to findings.
-5. **Validator** — PoC validation (Strix-style): every candidate finding gets
-   a real exploit attempt; marked `validated` or `false_positive`.
-6. **Storage** — async SQLite (Postgres-replaceable) persists the full
-   dual-graph audit trail for resume-on-restart.
-7. **Report** — CVSS-scored, OWASP-categorized Markdown/JSON compliance
-   reports.
-
----
-
-## ARTEX Dual-Graph Architecture
-
-### Asset Graph (shared, source of truth — what exists)
+## Data Flow
 
 ```
-root_domain → subdomain → IP → service → endpoint
+challenge → state machine → LLM step → tool call
+                                ↳ PolicyGateway gate (allow/deny)
+                                ↳ SafeToolRunner dispatch
+                                ↳ EvidenceStore + JsonlTracer
+                                ↳ state machine transition (6-state loop)
+                                ↳ LoopGuard dedup check
 ```
 
-- Globally shared across tasks, deduplicated by value.
-- Nodes: `Asset` (root_domain, subdomain, ip, port, service, endpoint, url).
-- Indexed by target, type, and value for O(1) lookup.
-- Persisted to `assets` + `asset_edges` tables.
-
-### Exploration Graph (per task — what was tried)
-
-```
-goal → intent → fact → finding
-```
-
-- Per-task lineage via edges (spawns / yields / proves).
-- Nodes: `Intent`, `Fact`, `Finding`.
-- Anchors link exploration nodes to concrete assets (coverage tracking).
-- Persisted to `task_intents`, `task_facts`, `task_findings`,
-  `exploration_anchors`, `graph_edges`.
-
-### Anchors
-
-An `Anchor` links an exploration node to an asset with a relation:
-`derived_from`, `anchors_to`, `proves`, `targets`. Anchors enable coverage
-analysis: which assets have been exercised, which remain unprobed.
-
----
-
-## Autonomy with Brakes
-
-Three independent enforcement layers; **no execution path bypasses any of
-them**.
-
-| Layer | Class | Responsibility |
-|---|---|---|
-| ScopeGate | `scope.py` | Allowlist/denylist on target values (fnmatch + substring). Deny-wins. |
-| ToolExecutor | `tools.py` | Pre-execution scope check; denied targets return exit code -1. |
-| ApprovalGate | `scope.py` | Human-in-the-loop for sensitive tools (`shell`, `exploit`, `injection`, `brute_force`, `fuzz`). |
-
-Additionally:
-- **Budget** — token and turn caps per task; loop halts when exhausted.
-- **LoopGuard** — dedup prevents repeated identical intents.
-- **No shell** — external binaries run via `create_subprocess_exec` with an
-  explicit argv list (no `shell=True`), preventing shell injection.
-
----
+1. **State machine** loads challenge metadata, target, rules, budget.
+2. **LLM step** proposes tool calls within the enabled tool set (B0–B4).
+3. **PolicyGateway** checks host:port allowlist, IP blocks, SSRF, redirect
+   targets, destructive commands, context size.
+4. **SafeToolRunner** executes, captures evidence artifacts, auto-extracts
+   client-side surface (JS/API/endpoints), detects prompt injection in
+   responses.
+5. **EvidenceStore** persists assets (what exists) and frontier items (what
+   was tried) — dual-graph ledger.
+6. **JsonlTracer** emits instrumentation spans for ablation analysis.
+7. **State machine** transitions INIT → RECON_MAP → HYPOTHESIZE →
+   TEST_VALIDATE → REFLECT_CRITIC → COMPLETE/ABORT; LoopGuard fires on
+   repeated identical calls.
 
 ## Module Reference
 
 | Module | Purpose |
 |---|---|
-| `pentest_system/models.py` | Pydantic domain models: Target, Asset, Finding, Intent, Task, Evidence; enums (Severity, AssetType, IntentStatus, TaskStatus, FindingStatus, ApprovalDecision). |
-| `pentest_system/graph.py` | AssetGraph + ExplorationGraph (dual graph + anchors). |
-| `pentest_system/scope.py` | ScopeGate, ApprovalGate, Budget (autonomy with brakes). |
-| `pentest_system/proxy.py` | Recording MITM proxy (:8788) capturing request/response evidence. |
-| `pentest_system/tools.py` | ToolExecutor — real tool binaries + built-in vuln templates; tool chaining. |
-| `pentest_system/planner.py` | Rule-based Planner — intent dispatch, uncovered-direction logic. |
-| `pentest_system/llm_planner.py` | LLMPlanner via LiteLLM + HybridPlanner (LLM first, rule fallback). |
-| `pentest_system/worker.py` | Worker — executes intents, writes assets/facts/findings, evaluates findings. |
-| `pentest_system/validator.py` | PoCValidator — Strix-style PoC validation. |
-| `pentest_system/report.py` | CVSS scoring + Markdown/JSON compliance reports. |
-| `pentest_system/storage.py` | Durable async SQLite repository for the full dual-graph audit trail. |
-| `pentest_system/engine.py` | PentestEngine — closed-loop orchestrator with resume-on-restart. |
-| `pentest_system/api.py` | FastAPI REST API. |
-| `pentest_system/cli.py` | Typer CLI: `pentest run`, `pentest web`, `pentest report`, `pentest summary`. |
+| `agent/policy/gateway.py` | PolicyGateway — fail-closed scope, IP/SSRF/prompt-injection guards |
+| `agent/tools/runner.py` | SafeToolRunner — moat dispatch, session jars, browser pool, OAST canaries |
+| `agent/state_machine.py` | AgentStateMachine — 6-state non-linear loop |
+| `agent/critic/loop_guard.py` | LoopGuard dedup + HypothesisCritic overclaim rejection |
+| `agent/storage/ledger.py` | EvidenceStore — SQLite dual-graph ledger + artifact store |
+| `agent/telemetry/tracer.py` | JsonlTracer — instrumentation contract spans |
+| `agent/hermes_runner.py` | Episode runner, DeepSeek adapter, B0–B4 tool schemas |
+| `agent/mdpsec_integration/playbook_extractor.py` | mdpsec phases → typed hypotheses → Strix skills |
+| `agent/positive_controls.py` | Oracle qualification (known solutions, no LLM/API key) |
+| `agent/strix_integration.py` | Strix Caido proxy execution wrapper |
+| `agent/scope/ingestor.py` | HuntDeck + arkadiyt scope ingestion + ScopeMatcher |
+| `agent/source_analysis/__init__.py` | Client-side greybox extraction (HTML/JS/sourcemaps) |
+| `agent/reporting/__init__.py` | SARIF 2.1.0 + Markdown findings reports |
+| `agent/scanners/secrets.py` | Secret scanning (trufflehog/gitleaks/semgrep), redacted output |
+| `agent/corpus/payloads.py` | SecLists + PayloadsAllTheThings corpus loader |
+| `agent/checkpoint/__init__.py` | Resumable session checkpoint store (Merkle-chained) |
+| `agent/providers/__init__.py` | Multi-provider LLM router with failover + cost accounting |
 
----
+## Configs (B0–B4 ablation)
 
-## Data Flow
+| Config | Tools | Critic | Playbooks | Browser |
+|---|---|---|---|---|
+| B0 | http_request, session_manage, artifact_search, hypothesis_ledger | off | off | off |
+| B1 | + crawl_extract, fuzz_endpoints | off | off | off |
+| B2 | B1 (ledger active) | off | off | off |
+| B3 | B2 + browser_action | on | on | off |
+| B4 | B3 + python_sandbox, external_tool | on | on | on |
 
-```
-1. User creates a task (target + scope + goal)  ──►  Storage (tasks)
-2. Planner dispatches an intent                 ──►  ExplorationGraph (intents)
-3. Worker executes intent via ToolExecutor      ──►  ToolResult + proxy events
-4. Worker writes facts + assets + findings      ──►  both graphs + Storage
-5. Validator runs PoC on each finding           ──►  validated / false_positive
-6. ReportGenerator renders Markdown + JSON      ──►  compliance report
-```
+## Lab Targets
 
-Every step flushes to durable Storage, so a restart resumes exactly where it
-left off (in-memory graphs are repopulated from Storage via `_load_graphs`).
+- OWASP Juice Shop — `127.0.0.1:3000` (`lab-juice-shop`)
+- DVWA — `127.0.0.1:8081` (`lab-dvwa`)
+- `labs/docker-compose.yml` — start both, reset between seeds
 
----
+## Instrumentation Contract
 
-## Technology Stack
-
-| Layer | Technology |
+| Span type | Required fields |
 |---|---|
-| Language | Python 3.10+ |
-| Web framework | FastAPI |
-| ASGI server | uvicorn |
-| HTTP client | httpx |
-| Data validation | Pydantic v2 |
-| CLI | Typer + Rich |
-| Async SQLite | aiosqlite |
-| LLM routing | LiteLLM |
-| Console output | Rich |
-| Database | SQLite (default), Postgres-replaceable |
-
----
-
-## Extensibility
-
-- **New tools:** Add the tool name to `ToolExecutor.BUILTIN_TOOLS` for
-  built-ins, or call an external binary via `_run_external` (no shell).
-- **New planners:** Implement a class with `dispatch()` returning `Intent
-  | None`; plug into `HybridPlanner`.
-- **New validators:** Substitute a different `PoCValidator` implementation
-  in `PentestEngine`.
-- **New storage backends:** Implement the `Storage` interface; PostgreSQL is
-  a drop-in target (same schema).
-- **LLM providers:** Any LiteLLM-compatible endpoint via env vars.
+| `llm_call` | model, tokens_in, tokens_out, cost_usd |
+| `tool_call` | tool, ok, elapsed_ms, result_status, result_artifact, result_error |
+| `policy_block` | tool, reason |
+| `critic_alert` | reason |
+| `episode_end` | solved, steps_taken, cost_usd, policy_blocks, failure_reason, trace_path |

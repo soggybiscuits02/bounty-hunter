@@ -1,26 +1,52 @@
-# Pentest System
+# AI Bounty Hunter
 
-Production-grade autonomous penetration testing platform combining:
+Autonomous penetration testing agent for local lab targets (OWASP Juice Shop,
+DVWA). Phase 1 hardened stack: deterministic PolicyGateway scope enforcement,
+SafeToolRunner moat, non-linear state machine, LoopGuard dedup, EvidenceStore
+dual-graph ledger, JsonlTracer instrumentation, Strix integration, oracle
+qualification, positive controls, and B0–B4 ablation runner.
 
-* **ARTEX** — dual-graph architecture (asset graph + exploration graph),
-  planner/worker closed loop, recording MITM proxy, scope/approval/budget
-  gates, evidence-backed findings.
-* **Strix** — multi-agent PoC validation, CVSS scoring, compliance-ready
-  reporting, auto-remediation hints.
+**Authorized targets only.** Local lab containers (Juice Shop `:3000`, DVWA
+`:8081`) behind `127.0.0.1`. Never run against out-of-scope hosts.
 
-Self-hosted, model-agnostic, single Python process with an embedded FastAPI
-dashboard. **All state is durable** (SQLite, Postgres-replaceable) so tasks,
-assets, findings, and proxy traffic survive restarts.
+---
 
-**Authorized use only.** Test only systems you own or have explicit written
-permission to assess.
+## Architecture
+
+```
+planner → intent → worker (SafeToolRunner → PolicyGateway → target)
+                                              ↳ evidence → ledger + tracer
+                                              ↳ state machine (6-state loop)
+                                              ↳ LoopGuard dedup
+```
+
+**Single enforcement path:** `PolicyGateway` is the sole scope enforcer.
+Every tool call is gated before execution — allowlist of exact `host:port`
+pairs, private/metadata IP block, SSRF/redirect re-validation, prompt-injection
+stripping on all target-sourced content. No parallel execution path bypasses it.
+
+**State machine** (`agent/state_machine.py`): INIT → RECON_MAP → HYPOTHESIZE
+→ TEST_VALIDATE → REFLECT_CRITIC → COMPLETE/ABORT. Non-linear, with
+reflect-to-hypothesize pivot and budget/dead-end abort.
+
+**Moat capabilities** (`agent/tools/runner.py`): real `http_request`,
+`session_manage` (multi-account cookies/JWT/CSRF/TOTP), `artifact_search`
+(client-side JS greybox extraction), `hypothesis_ledger`, `browser_action`
+(Playwright isolated contexts), `external_tool` (nuclei/nmap/httpx/sqlmap
+gated by PolicyGateway), `oast_canary`.
+
+**Instrumentation contract** (`agent/telemetry/tracer.py`): JSONL episode
+traces — `llm_call`, `tool_call`, `policy_block`, `critic_alert`,
+`hypothesis_added`, `episode_end`. `tool_call` spans record `result_status`,
+`result_artifact`, `result_error`; `episode_end` records `solved`,
+`steps_taken`, `cost_usd`, `policy_blocks`, `failure_reason`, `trace_path`.
 
 ---
 
 ## Quick start
 
 ```bash
-cd C:/Users/ez/pentest-system
+cd C:/Users/ez/bounty-hunter
 
 python -m venv .venv
 source .venv/Scripts/activate        # Git Bash / MSYS
@@ -29,118 +55,54 @@ source .venv/Scripts/activate        # Git Bash / MSYS
 
 pip install -e .
 
-# Run an autonomous pentest against a target
-# (durable SQLite at ~/.pentest-system/pentest.db)
-pentest run http://127.0.0.1:18787 --auto-approve
+# Start local labs (Docker)
+docker compose -f labs/docker-compose.yml up -d
 
-# Launch the web dashboard
-pentest web                          # → http://127.0.0.1:8787
+# Run dry-run ablation (MockLLM, $0 cost)
+python eval/run_ablation.py --config B0 --mock --limit 3
 
-# Inspect storage counts
-pentest summary
-
-# Render a report from a findings JSON file
-pentest report findings.json
+# Run full integration tests
+python -m pytest tests/ -q
 ```
 
 ---
 
-## Architecture
+## Core modules
 
-```text
-planner → intent → worker (real tools) → proxy evidence → finding
-                                               ↳ validator (PoC) → validated finding → report
-                                                ↳ durable storage (SQLite/Postgres)
-```
-
-Dual graph (ARTEX):
-* **Asset graph** (shared, source of truth): root_domain → subdomain → IP →
-  service → endpoint, deduplicated by value.
-* **Exploration graph** (per task): goal → intent → fact → finding, lineage
-  via spawns/yields/proves edges, anchored to concrete assets.
-* **Anchors** link exploration nodes to assets (coverage tracking).
-
-Autonomy with brakes (scope/deny gates, human-in-the-loop approvals, token
-& turn budgets). Single enforcement path: ScopeGate is the sole scope
-enforcer; no parallel execution path bypasses it.
-
-Strix-style validation: every candidate finding gets a real PoC attempt;
-findings are marked `validated` or `false_positive` with CVSS scoring and
-OWASP categorization. Reports are generated in Markdown and JSON.
-
----
-
-## Modules
-
-* `pentest_system/models.py` — Target, Asset, Finding, Intent, Task, Evidence, enums
-* `pentest_system/graph.py` — AssetGraph + ExplorationGraph (dual graph + anchors)
-* `pentest_system/scope.py` — ScopeGate, ApprovalGate, Budget (autonomy with brakes)
-* `pentest_system/proxy.py` — Recording MITM proxy (:8788) capturing request/response evidence
-* `pentest_system/tools.py` — real tool executor (nuclei/nmap + built-in HTTP checks)
-* `pentest_system/planner.py` — intent dispatch, uncovered-direction logic
-* `pentest_system/llm_planner.py` — LLM-driven planner via LiteLLM + rule-based fallback
-* `pentest_system/worker.py` — executes intents, writes assets/facts/findings
-* `pentest_system/validator.py` — PoC validation (Strix-style)
-* `pentest_system/report.py` — CVSS scoring + Markdown/JSON compliance reports
-* `pentest_system/storage.py` — durable SQLite repository for the full dual-graph audit trail
-* `pentest_system/engine.py` — closed-loop orchestrator with resume support
-* `pentest_system/api.py` — FastAPI REST API
-* `pentest_system/cli.py` — `pentest run` / `pentest web` / `pentest report` / `pentest summary`
-
----
-
-## Documentation
-
-| Document | Location |
+| Module | Purpose |
 |---|---|
-| Architecture | `docs/ARCHITECTURE.md` |
-| API reference | `docs/API.md` |
-| CLI reference | `docs/CLI.md` |
-| Benchmarks (B0–B4 ablation) | `docs/BENCHMARKS.md` |
-| Setup | `docs/SETUP.md` |
-| Runbook (operations) | `docs/RUNBOOK.md` |
-| Mathematics (CVSS, cost, coverage) | `docs/MATH.md` |
-| Contributing | `CONTRIBUTING.md` |
-| Code of Conduct | `CODE_OF_CONDUCT.md` |
-| Security policy | `SECURITY.md` |
-| Changelog | `CHANGELOG.md` |
-| License | `LICENSE` |
-| Agent instructions | `AGENT.md` |
-| Research paper | `paper/main.tex` |
+| `agent/policy/gateway.py` | PolicyGateway — fail-closed scope, IP/SSRF/prompt-injection guards |
+| `agent/tools/runner.py` | SafeToolRunner — moat tool dispatch, session jars, browser pool |
+| `agent/state_machine.py` | AgentStateMachine — 6-state non-linear loop |
+| `agent/critic/loop_guard.py` | LoopGuard + HypothesisCritic dedup/overclaim rejection |
+| `agent/storage/ledger.py` | EvidenceStore — SQLite dual-graph ledger + artifact store |
+| `agent/telemetry/tracer.py` | JsonlTracer — instrumentation contract spans |
+| `agent/hermes_runner.py` | Episode runner, DeepSeek adapter, B0–B4 tool schemas |
+| `agent/mdpsec_integration/playbook_extractor.py` | mdpsec phases → typed hypotheses → Strix skills |
+| `agent/positive_controls.py` | Oracle qualification (known solutions, no LLM/API key) |
+| `eval/run_ablation.py` | B0–B4 ablation runner with lab reset between seeds |
+| `agent/strix_integration.py` | Strix (Caido proxy) execution wrapper |
 
 ---
 
-## CLI
+## Configs (B0–B4 ablation)
 
-```
-pentest run <target> [--auto-approve] [--no-proxy] [--db PATH]
-pentest web [--host HOST] [--port PORT] [--db PATH]
-pentest report [FINDINGS_JSON]
-pentest summary [--db PATH]
-```
+| Config | Tools | Critic | Playbooks | Browser |
+|---|---|---|---|---|
+| B0 | http_request, session_manage, artifact_search, hypothesis_ledger | off | off | off |
+| B1 | + crawl_extract, fuzz_endpoints | off | off | off |
+| B2 | B1 + ledger | off | off | off |
+| B3 | B2 + browser_action | on | on | off |
+| B4 | B3 + python_sandbox, external_tool | on | on | on |
 
----
-
-## API
-
-* `GET /` — status
-* `POST /tasks` — create a pentest task
-* `POST /tasks/{id}/run` — execute the closed loop
-* `GET /tasks` — list tasks
-* `GET /tasks/{id}` — get a task
-* `GET /assets` — list assets (optionally `?target_id=`)
-* `GET /findings` — list findings (optionally `?task_id=`)
-* `GET /tasks/{id}/report?format=md\|json` — compliance report
-* `POST /approvals/{id}/decide` — approve/deny a pending intent
-* `GET /proxy/events` — captured MITM traffic evidence
-* `GET /tasks/{id}/intents` / `/facts` / `/anchors` — exploration graph details
-* `GET /summary` — storage counts
+Run: `python eval/run_ablation.py --config all --mock --seeds 3`
 
 ---
 
 ## Legal
 
-Use only against systems you own or are explicitly authorized to test.
+Authorized local lab targets only. No automated submission or payout. Human
+gate required before scope approval, exploit validation, and report review.
 
 ## License
 
