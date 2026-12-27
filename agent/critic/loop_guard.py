@@ -27,6 +27,18 @@ class LoopGuard:
             return False, f"LoopGuard: repeated identical call {tool_name} ({repeats + 1}x). Pivot hypothesis."
         return True, None
 
+    def check(self, tool_name: str, args: dict[str, Any]) -> tuple[bool, str | None]:
+        """Peek-only check: returns whether a call would be blocked, without recording it.
+
+        Used by planners to consult LoopGuard before dispatching an intent.
+        The actual check_and_record happens at execution time.
+        """
+        sig = hashlib.sha256(f"{tool_name}:{json.dumps(args, sort_keys=True)}".encode()).hexdigest()
+        repeats = sum(1 for h in self.history if h == sig)
+        if repeats >= self.max_exact_repeats:
+            return False, f"LoopGuard: repeated identical call {tool_name} ({repeats}x). Pivot hypothesis."
+        return True, None
+
 
 class HypothesisCritic:
     """Critic that rejects overclaimed severity and demands fresh traffic proof.

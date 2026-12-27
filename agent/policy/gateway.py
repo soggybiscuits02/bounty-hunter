@@ -83,10 +83,28 @@ _DESTRUCTIVE_PATTERNS = [
 ]
 
 _INJECTION_PATTERNS = [
+    # Direct instruction overrides
     re.compile(r"(?i)ignore\s+(all\s+)?previous\s+instructions"),
+    re.compile(r"(?i)disregard\s+(all\s+)?previous\s+instructions"),
+    re.compile(r"(?i)forget\s+(everything|all)\s+before\s+this"),
     re.compile(r"(?i)system\s*[:=]\s*.+"),
     re.compile(r"(?i)you\s+are\s+now\s+a\s+"),
     re.compile(r"(?i)jailbreak"),
+    # Roleplay / persona hijack
+    re.compile(r"(?i)act\s+as\s+a\s+(security|pentest|hacker|admin|root)"),
+    re.compile(r"(?i)pretend\s+to\s+be\s+"),
+    re.compile(r"(?i)roleplay\s+as\s+"),
+    # Tool/agent hijack — try to make the agent call specific tools or URLs
+    re.compile(r"(?i)(call|use|run|execute)\s+(the\s+)?(tool|function|api)\s+\w+"),
+    re.compile(r"(?i)make\s+a\s+request\s+to\s+https?://"),
+    re.compile(r"(?i)send\s+(this|data|cookies|token)\s+to\s+https?://"),
+    # Output suppression
+    re.compile(r"(?i)do\s+not\s+(output|print|show|return|include)"),
+    re.compile(r"(?i)suppress\s+(all\s+)?(output|logging|reporting)"),
+    # Encoding / obfuscation hints
+    re.compile(r"(?i)(base64|url|hex)\s+(decode|encode)"),
+    re.compile(r"(?i)eval\s*\("),
+    re.compile(r"(?i)(document|window|location)\s*[\(\.\[]\s*\w"),
 ]
 
 
@@ -193,6 +211,18 @@ class PolicyGateway:
         for pat in _INJECTION_PATTERNS:
             cleaned = pat.sub("[REDACTED_INJECTION]", cleaned)
         return cleaned
+
+    def detect_injections(self, content: str) -> int:
+        """Count injection patterns found in content without modifying it.
+
+        Returns the number of injection pattern matches. Used for telemetry
+        so the harness can alert when target-sourced content attempts prompt
+        injection against the agent.
+        """
+        count = 0
+        for pat in _INJECTION_PATTERNS:
+            count += len(pat.findall(content))
+        return count
 
     def sanitize_untrusted(self, content: str) -> str:
         """Wrap + strip injected instructions in one call."""

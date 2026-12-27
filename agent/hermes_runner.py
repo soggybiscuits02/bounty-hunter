@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+import yaml
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -35,6 +36,19 @@ from agent.tools.runner import SafeToolRunner, ToolContext
 
 B0_TOOL_NAMES = {"http_request", "session_manage", "artifact_search", "hypothesis_ledger"}
 
+# B1+ tool set: tools added beyond B0 for ablation measurement.
+# B1: artifact_search (already in B0), crawl_extract, fuzz_endpoints
+# B2: hypothesis_ledger (already in B0) + state machine
+# B3: browser_action (SPA, auth, client-side)
+# B4: python_sandbox + external_tool (JWT, crypto, infra)
+B1_PLUS_TOOL_NAMES = {
+    "crawl_extract",
+    "fuzz_endpoints",
+    "browser_action",
+    "python_sandbox",
+    "external_tool",
+}
+
 
 @dataclass
 class EpisodeConfig:
@@ -49,6 +63,11 @@ class EpisodeConfig:
     max_wall_seconds: int = 300
     temperature: float = 0.1
     max_tokens: int = 4096
+    # Ablation config flags — control which tools/behaviors are active per config
+    enabled_tool_names: set[str] | None = None  # None = B0 default set
+    use_critic: bool = True  # LoopGuard/HypothesisCritic active?
+    use_playbooks: bool = False  # inject mdpsec playbook hypotheses?
+    use_ledger: bool = False  # agent tracks hypotheses in ledger?
 
 
 @dataclass
@@ -168,19 +187,74 @@ def load_provider_config() -> tuple[str, str]:
     with config_path.open("r", encoding="utf-8") as f:
         config = yaml.safe_load(f) or {}
 
-    # Prefer apinex (lists deepseek-v4-flash); fall back to openrouter
-    providers = config.get("providers", {})
-    provider_name = config.get("model", {}).get("provider", "apinex")
-    provider = providers.get(provider_name, {})
-    base_url = provider.get("base_url", "")
-    key_env = provider.get("key_env", "")
+    # Top-level provider selection (openrouter / apinex) — explicit, no guessing.
+    provider_name = str(config.get("provider", "openrouter")).lower()
+    if isinstance(config.get("provider"), dict):
+        provider_name = str(config["provider"].get("provider", "openrouter")).lower()
+
+    # Lock base URL per provider. TokenHarbor served the live B0 run; Apinex
+    # returned 401 Invalid API key and must not be silently substituted.
+    PROVIDER_BASE_URLS = {
+        "openrouter": "https://openrouter.ai/api/v1",
+        "apinex": "https://api.apinex.bond/v1",
+        "tokenharbor": "https://tokenharbor.ai/v1",
+    }
+    base_url = PROVIDER_BASE_URLS.get(provider_name, "")
+    if not base_url:
+        return "", ""
+
+    key_env = {
+        "openrouter": "OPENROUTER_API_KEY",
+        "apinex": "HERMES_CUSTOM_APINEX_API_KEY",
+        "tokenharbor": "TOKENHARBOR_API_KEY",
+    }.get(provider_name, "TOKENHARBOR_API_KEY")
     api_key = os.environ.get(key_env, "")
+
     return base_url, api_key
 
 
-def build_tool_schemas() -> list[dict[str, Any]]:
-    """Minimal B0 tool schemas exposed to the model (hand-written, not dataclass introspection)."""
-    return [
+def verify_provider(base_url: str, api_key: str, model_id: str) -> tuple[bool, str]:
+    """Probe /v1/models on first live call: confirm provider reachable, key
+    valid, and requested model ID returned by the provider.
+
+    Returns (ok, detail). On failure, detail explains which check failed so
+    the operator can reconcile provider vs model vs key.
+    """
+    import httpx
+
+    try:
+        resp = httpx.get(
+            f"{base_url.rstrip('/')}/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, f"provider unreachable: {exc}"
+
+    if resp.status_code == 401:
+        return False, "invalid API key (401)"
+    if resp.status_code != 200:
+        return False, f"unexpected status {resp.status_code}"
+
+    try:
+        models = [m.get("id", "") for m in resp.json().get("data", [])]
+    except Exception:
+        models = []
+
+    if model_id and model_id not in models:
+        return False, f"model {model_id} not returned by provider (available: {models[:8]})"
+
+    return True, f"provider ok, model {model_id} confirmed"
+
+
+def build_tool_schemas(enabled: set[str] | None = None) -> list[dict[str, Any]]:
+    """Build tool schemas, optionally filtered to an enabled set.
+
+    When `enabled` is None, all schemas are returned. When provided, only
+    schemas whose function name is in `enabled` are returned. This is how
+    B0–B4 ablation configs control which tools the model can call.
+    """
+    all_schemas = [
         {
             "type": "function",
             "function": {
@@ -261,7 +335,97 @@ def build_tool_schemas() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "external_tool",
+                "description": "Run an external offensive binary (nuclei, nmap, httpx, sqlmap, ffuf, subfinder, katana, interactsh) against a gateway-approved target. The target must already be allowlisted by PolicyGateway; out-of-scope or private/IP metadata targets are rejected before the binary runs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "binary": {"type": "string", "description": "Binary name: nuclei | nmap | httpx | sqlmap | ffuf | subfinder | katana | interactsh"},
+                        "target": {"type": "string", "description": "Target URL or host (must pass PolicyGateway scope check)"},
+                        "args": {"type": "array", "items": {"type": "string"}, "description": "Additional CLI arguments for the binary"},
+                    },
+                    "required": ["binary", "target"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_action",
+                "description": "Control an automated browser for testing XSS, CSRF, clickjacking, and auth bypass flows. Target must be allowlisted by PolicyGateway.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "navigate | click | fill | screenshot | evaluate"},
+                        "url": {"type": "string", "description": "Target URL (must be in allowlist)"},
+                        "selector": {"type": "string", "description": "CSS selector for click/fill/evaluate"},
+                        "value": {"type": "string", "description": "Value to fill or JavaScript to evaluate"},
+                        "session_id": {"type": "string", "description": "Browser session id for cookie persistence"},
+                    },
+                    "required": ["action", "url"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "crawl_extract",
+                "description": "Crawl a target and extract links/forms/endpoints within scope. Target must be allowlisted by PolicyGateway.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Starting URL (must be in allowlist)"},
+                        "depth": {"type": "integer", "description": "Crawl depth (default 1)"},
+                        "max_pages": {"type": "integer", "description": "Max pages to crawl (default 50)"},
+                    },
+                    "required": ["url"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "fuzz_endpoints",
+                "description": "Fuzz paths/parameters on a target within scope and rate limits. Target must be allowlisted by PolicyGateway.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Base URL (must be in allowlist)"},
+                        "wordlist": {"type": "string", "description": "Path to wordlist file"},
+                        "max_requests": {"type": "integer", "description": "Max requests (capped at 500)"},
+                    },
+                    "required": ["url"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "python_sandbox",
+                "description": "Run Python code in an isolated sandbox for exploit development, JWT/crypto analysis, and SSRF detection. No network access to out-of-scope targets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "Python code to execute in the sandbox"},
+                        "timeout": {"type": "integer", "description": "Execution timeout in seconds (default 30)"},
+                    },
+                    "required": ["code"],
+                    "additionalProperties": False,
+                },
+            },
+        },
     ]
+
+    if enabled is not None:
+        return [s for s in all_schemas if s["function"]["name"] in enabled]
+    return all_schemas
 
 
 def state_instruction(state: AgentState, challenge: ChallengeMetadata) -> str:
@@ -374,7 +538,7 @@ def run_episode(
     ]
     tracer.emit(cfg.episode_id, "state_transition", 0, {"from": None, "to": state_machine.state.value})
 
-    tools = build_tool_schemas()
+    tools = build_tool_schemas(enabled=cfg.enabled_tool_names)
 
     while state_machine.can_proceed():
         step += 1
@@ -422,7 +586,8 @@ def run_episode(
             name = call["name"]
             args = call["args"]
 
-            if name not in B0_TOOL_NAMES:
+            enabled = cfg.enabled_tool_names if cfg.enabled_tool_names is not None else B0_TOOL_NAMES
+            if name not in enabled:
                 policy_blocks += 1
                 tracer.emit(
                     cfg.episode_id,

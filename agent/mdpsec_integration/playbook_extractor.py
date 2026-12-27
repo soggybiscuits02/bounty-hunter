@@ -295,6 +295,40 @@ class MDPSECIntegration:
         hypotheses.sort(key=lambda h: (h.priority, pid_order(pid := h.source_phase, relevant_phases)))
         return hypotheses[:max_hypotheses]
 
+    def load_skill_definitions(self) -> list[dict[str, Any]]:
+        """Load Strix-compatible skill definitions from the skills/ SKILL.md files.
+
+        Returns a list of skill dicts, each with at least ``name`` and
+        ``description`` parsed from the SKILL.md frontmatter/header.
+        """
+        skills: list[dict[str, Any]] = []
+        if not self.skills_dir.exists():
+            return skills
+        for skill_file in sorted(self.skills_dir.glob("*/SKILL.md")):
+            text = skill_file.read_text(encoding="utf-8")
+            name = skill_file.parent.name
+            description = ""
+            # YAML frontmatter --- ... ---
+            if text.startswith("---\n"):
+                end = text.find("\n---\n", 4)
+                if end != -1:
+                    front = text[4:end]
+                    for line in front.splitlines():
+                        if line.startswith("description:"):
+                            description = line.split(":", 1)[1].strip()
+                            break
+                        if line.startswith("name:"):
+                            name = line.split(":", 1)[1].strip() or name
+            skills.append(
+                {
+                    "name": name,
+                    "description": description,
+                    "path": str(skill_file),
+                    "skill_dir": str(skill_file.parent),
+                }
+            )
+        return skills
+
 
 def pid_order(phase_id: str, ordered: list[str]) -> int:
     """Return the index of a phase in the ordered list (for stable sorting)."""

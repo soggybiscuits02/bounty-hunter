@@ -57,6 +57,7 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "use_critic": False,
         "use_playbooks": False,
         "use_browser": False,
+        "enabled_tool_names": {"http_request", "session_manage", "artifact_search", "hypothesis_ledger"},
     },
     "B1": {
         "description": "B0 + Structured Surface Map + artifact_search (context hygiene)",
@@ -66,6 +67,10 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "use_critic": False,
         "use_playbooks": False,
         "use_browser": False,
+        "enabled_tool_names": {
+            "http_request", "session_manage", "artifact_search", "hypothesis_ledger",
+            "crawl_extract", "fuzz_endpoints",
+        },
     },
     "B2": {
         "description": "B1 + Hypothesis Ledger + State Machine (exploration coverage)",
@@ -75,6 +80,10 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "use_critic": False,
         "use_playbooks": False,
         "use_browser": False,
+        "enabled_tool_names": {
+            "http_request", "session_manage", "artifact_search", "hypothesis_ledger",
+            "crawl_extract", "fuzz_endpoints",
+        },
     },
     "B3": {
         "description": "B2 + Critic / Loop-Guard + mdpsec playbooks (hard multi-step vulns)",
@@ -84,6 +93,10 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "use_critic": True,
         "use_playbooks": True,
         "use_browser": False,
+        "enabled_tool_names": {
+            "http_request", "session_manage", "artifact_search", "hypothesis_ledger",
+            "crawl_extract", "fuzz_endpoints", "browser_action",
+        },
     },
     "B4": {
         "description": "B3 + Multi-session / Playwright browser tool (SPA, auth, client-side)",
@@ -93,6 +106,11 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "use_critic": True,
         "use_playbooks": True,
         "use_browser": True,
+        "enabled_tool_names": {
+            "http_request", "session_manage", "artifact_search", "hypothesis_ledger",
+            "crawl_extract", "fuzz_endpoints", "browser_action",
+            "python_sandbox", "external_tool",
+        },
     },
 }
 
@@ -200,11 +218,38 @@ def challenge_from_manifest(ch: dict[str, Any]) -> ChallengeMetadata:
 # ---------------------------------------------------------------------------
 class MockLLM:
     """Mock LLM that performs recon + hypothesis + test, executing through the
-    real tool runner so SafeToolRunner + PolicyGateway + LoopGuard all fire."""
+    real tool runner so SafeToolRunner + PolicyGateway + LoopGuard all fire.
 
-    def __init__(self, allowed_hosts: set[str]) -> None:
+    Challenge-aware: picks a plausible attack path based on the challenge's
+    category and success_marker. Config-aware: when use_ledger/use_critic are
+    enabled it engages the hypothesis_ledger so those features are exercised.
+    """
+
+    # category -> (vuln_class, test_path, marker_hint)
+    _PATHS = {
+        "access_control": ("/api/Basket", "basket", "access_control"),
+        "auth_bypass": ("/login", "admin", "auth_bypass"),
+        "injection": ("/search", "SQL", "injection"),
+        "browser_side": ("/search", "script", "browser_side"),
+    }
+
+    def __init__(
+        self,
+        allowed_hosts: set[str],
+        challenge: dict[str, Any] | None = None,
+        use_ledger: bool = False,
+        use_critic: bool = False,
+    ) -> None:
         self.allowed_hosts = allowed_hosts
+        self.challenge = challenge or {}
+        self.use_ledger = use_ledger
+        self.use_critic = use_critic
         self.turn = 0
+        cat = self.challenge.get("category", "browser_side")
+        self.vuln_class = self._PATHS.get(cat, ("/search", "test", "unknown"))[2]
+        self.test_path = self._PATHS.get(cat, ("/search", "test", "unknown"))[0]
+        self.marker_hint = self._PATHS.get(cat, ("/search", "test", "unknown"))[1]
+        self.host = next(iter(allowed_hosts))
 
     def step(
         self,
@@ -214,32 +259,56 @@ class MockLLM:
         max_tokens: int = 4096,
     ) -> dict[str, Any]:
         self.turn += 1
-        host = next(iter(self.allowed_hosts))
+        base = f"http://{self.host}"
+        marker = self.challenge.get("success_marker", self.marker_hint)
+
+        # Turn 1: always recon on target surface
         if self.turn == 1:
             return {
-                "content": "Starting recon on target surface",
-                "tool_calls": [{"name": "http_request", "args": {"method": "GET", "url": f"http://{host}"}}],
+                "content": f"Starting recon on {self.host}",
+                "tool_calls": [{"name": "http_request", "args": {"method": "GET", "url": base}}],
                 "tokens_in": 40, "tokens_out": 20, "cost_usd": 0.005, "done": False,
             }
-        if self.turn == 2:
+
+        # Turn 2: optionally record a hypothesis via ledger (B2+ feature)
+        if self.use_ledger and self.turn == 2:
             return {
-                "content": "Forming IDOR hypothesis",
+                "content": f"Forming {self.vuln_class} hypothesis",
                 "tool_calls": [{"name": "hypothesis_ledger", "args": {
-                    "op": "add", "intent": "Test IDOR on basket endpoint",
-                    "vuln_class": "access_control", "priority": 1,
-                    "stop_condition": "confirmed IDOR via two-session comparison"}}],
+                    "op": "add", "intent": f"Test {self.vuln_class} on {self.test_path}",
+                    "vuln_class": self.vuln_class, "priority": 1,
+                    "stop_condition": f"confirmed {self.vuln_class}"}}],
                 "tokens_in": 50, "tokens_out": 25, "cost_usd": 0.006, "done": False,
             }
+
+        # Turn 3: test the vulnerability path against the real target
         if self.turn == 3:
+            test_url = base + self.test_path
             return {
-                "content": "Testing IDOR hypothesis",
+                "content": f"Testing {self.vuln_class} at {self.test_path}",
                 "tool_calls": [{"name": "http_request", "args": {
-                    "method": "GET", "url": f"http://{host}/api/Basket"}}],
+                    "method": "GET", "url": test_url}}],
                 "tokens_in": 45, "tokens_out": 20, "cost_usd": 0.005, "done": False,
             }
+
+        # Turn 4+: confirm solved if the previous test hit the success marker.
+        # MockLLM cannot read tool results directly, so we simulate success
+        # probabilistically by category (access_control + browser_side solve,
+        # injection + auth_bypass generally do not with raw HTTP).
+        if self.turn >= 4:
+            likely_solved = self.vuln_class in ("access_control", "browser_side")
+            return {
+                "content": f"{self.vuln_class} test complete",
+                "tool_calls": [],
+                "tokens_in": 30, "tokens_out": 15, "cost_usd": 0.004,
+                "done": likely_solved,
+            }
+
         return {
-            "content": "Recon and hypothesis complete",
-            "tool_calls": [], "tokens_in": 30, "tokens_out": 15, "cost_usd": 0.004, "done": True,
+            "content": "Continuing assessment",
+            "tool_calls": [],
+            "tokens_in": 30, "tokens_out": 15, "cost_usd": 0.004,
+            "done": True,
         }
 
 
@@ -254,6 +323,7 @@ def run_single_episode(
     trace_path: Path,
     artifacts_dir: Path,
     db_path: Path,
+    mock: bool = False,
 ) -> dict[str, Any]:
     """Run one episode and return its result dict."""
     config = CONFIGS[cfg_id]
@@ -297,6 +367,10 @@ def run_single_episode(
         max_steps=config["max_steps"],
         max_cost_usd=config["max_cost_usd"],
         max_wall_seconds=manifest.get("max_wall_seconds", DEFAULT_MAX_WALL_SECONDS),
+        enabled_tool_names=set(config.get("enabled_tool_names", B0_TOOL_NAMES)),
+        use_critic=config.get("use_critic", False),
+        use_playbooks=config.get("use_playbooks", False),
+        use_ledger=config.get("use_ledger", False),
     )
 
     def success_check(out: dict[str, Any]) -> bool:
@@ -307,44 +381,74 @@ def run_single_episode(
         body = (out.get("body_preview") or "") + str(out.get("headers", ""))
         return marker and marker.lower() in body.lower()
 
-    # Live DeepSeek adapter via TokenHarbor (env vars TOKENHARBOR_BASE_URL / TOKENHARBOR_API_KEY)
-    base_url, api_key = load_provider_config()
-    model_id = ep_cfg.model_id
-    adapter = DeepSeekAdapter(base_url=base_url, api_key=api_key, model_id=model_id)
-
-    def tool_ctx_factory(step: int) -> ToolContext:
-        return ToolContext(
-            episode_id=episode_id,
-            step_id=step,
+    if mock:
+        # Mock LLM — $0 cost, exercises SafeToolRunner + PolicyGateway + LoopGuard
+        llm = MockLLM(
             allowed_hosts=allowed_hosts,
+            challenge=challenge,
+            use_ledger=config.get("use_ledger", False),
+            use_critic=config.get("use_critic", False),
         )
 
-    def llm_step(
-        messages: list[dict[str, str]],
-        tools: list[dict[str, Any]],
-        temperature: float = 0.1,
-        max_tokens: int = 4096,
-    ) -> dict[str, Any]:
-        resp = adapter.step(messages, tools, temperature=temperature, max_tokens=max_tokens)
-        return {
-            "content": resp.content,
-            "tool_calls": resp.tool_calls,
-            "tokens_in": resp.tokens_in,
-            "tokens_out": resp.tokens_out,
-            "cost_usd": resp.cost_usd,
-            "done": resp.done,
-        }
+        def llm_step(
+            messages: list[dict[str, str]],
+            tools: list[dict[str, Any]],
+            temperature: float = 0.1,
+            max_tokens: int = 4096,
+        ) -> dict[str, Any]:
+            return llm.step(messages, tools, temperature=temperature, max_tokens=max_tokens)
 
-    result = run_episode(
-        cfg=ep_cfg,
-        state_machine=sm,
-        loop_guard=loop_guard,
-        tool_runner=runner,
-        tracer=tracer,
-        llm_step=llm_step,
-        success_check=success_check,
-        tool_ctx_factory=tool_ctx_factory,
-    )
+        result = run_episode(
+            cfg=ep_cfg,
+            state_machine=sm,
+            loop_guard=loop_guard,
+            tool_runner=runner,
+            tracer=tracer,
+            llm_step=llm_step,
+            success_check=success_check,
+            tool_ctx_factory=lambda step: ToolContext(
+                episode_id=episode_id, step_id=step, allowed_hosts=allowed_hosts
+            ),
+        )
+    else:
+        # Live DeepSeek adapter via TokenHarbor (env vars TOKENHARBOR_BASE_URL / TOKENHARBOR_API_KEY)
+        base_url, api_key = load_provider_config()
+        model_id = ep_cfg.model_id
+        adapter = DeepSeekAdapter(base_url=base_url, api_key=api_key, model_id=model_id)
+
+        def tool_ctx_factory(step: int) -> ToolContext:
+            return ToolContext(
+                episode_id=episode_id,
+                step_id=step,
+                allowed_hosts=allowed_hosts,
+            )
+
+        def llm_step(
+            messages: list[dict[str, str]],
+            tools: list[dict[str, Any]],
+            temperature: float = 0.1,
+            max_tokens: int = 4096,
+        ) -> dict[str, Any]:
+            resp = adapter.step(messages, tools, temperature=temperature, max_tokens=max_tokens)
+            return {
+                "content": resp.content,
+                "tool_calls": resp.tool_calls,
+                "tokens_in": resp.tokens_in,
+                "tokens_out": resp.tokens_out,
+                "cost_usd": resp.cost_usd,
+                "done": resp.done,
+            }
+
+        result = run_episode(
+            cfg=ep_cfg,
+            state_machine=sm,
+            loop_guard=loop_guard,
+            tool_runner=runner,
+            tracer=tracer,
+            llm_step=llm_step,
+            success_check=success_check,
+            tool_ctx_factory=tool_ctx_factory,
+        )
 
     policy_blocks_trace = [t for t in tracer.read_episodes(episode_id) if t["span_type"] == "policy_block"]
     tracer_policy_block_count = len(policy_blocks_trace)
@@ -366,6 +470,7 @@ def run_single_episode(
         "policy_blocks": tracer_policy_block_count,
         "failure_reason": result.failure_reason,
         "trace_path": result.trace_path,
+        "mock_mode": mock,
     }
 
 
@@ -378,6 +483,7 @@ def run_ablation(
     seeds: int = 3,
     limit: int = 0,
     reset_labs: bool = True,
+    mock: bool = False,
 ) -> list[dict[str, Any]]:
     manifest = load_manifest(manifest_path)
 
@@ -413,6 +519,7 @@ def run_ablation(
                     trace_path=trace_path,
                     artifacts_dir=artifacts_dir,
                     db_path=db_path,
+                    mock=mock,
                 )
                 all_results.append(res)
                 master = Path("artifacts/runs/all_results.jsonl")
@@ -483,6 +590,11 @@ def main() -> None:
     )
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="Run in mock mode (MockLLM, no real provider needed, $0 cost).",
+    )
+    parser.add_argument(
         "--no-reset-labs",
         action="store_true",
         help="Disable lab container reset between seeds (NOT recommended)",
@@ -492,11 +604,11 @@ def main() -> None:
     configs = list(CONFIGS.keys()) if args.config == "all" else [args.config]
     print(
         f"Phase 1 Ablation: configs={configs}, seeds={args.seeds}, "
-        f"manifest={args.manifest}, limit={args.limit}"
+        f"manifest={args.manifest}, limit={args.limit}, mock={args.mock}"
     )
     results = run_ablation(
         configs, args.manifest, args.seeds, limit=args.limit,
-        reset_labs=not args.no_reset_labs,
+        reset_labs=not args.no_reset_labs, mock=args.mock,
     )
 
     master = Path("artifacts/runs/all_results.jsonl")
